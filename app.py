@@ -1,4 +1,7 @@
 import glob
+import html
+import io
+import urllib.request
 import mimetypes
 import os
 import re
@@ -22,6 +25,35 @@ ALLOWED_HOSTS = (
     "twitter.com", "x.com", "pinterest.com", "pin.it",
     "youtube.com", "youtu.be", "reddit.com", "snapchat.com",
 )
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+IG_POST = re.compile(r"instagram\.com/(?:[^/?#]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
+
+
+def ig_photos(url: str):
+    """Photo posts: yt-dlp only handles video, so read the image from Instagram's public embed page.
+    Returns (list of full-size image URLs, uploader) — empty list if nothing found."""
+    m = IG_POST.search(url)
+    if not m:
+        return [], None
+    req = urllib.request.Request(f"https://www.instagram.com/p/{m.group(1)}/embed/captioned/",
+                                 headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    page = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+    out = []
+    for tag in re.findall(r'<img[^>]*class="EmbeddedMediaImage"[^>]*>', page):
+        src = re.search(r'\ssrc="([^"]+)"', tag)
+        if src:
+            u = html.unescape(src.group(1))
+            if u not in out:
+                out.append(u)
+    who = re.search(r'shared by (?:&#064;|@)([A-Za-z0-9_.]+)', page)
+    return out, (who.group(1) if who else None)
+
+
+def is_ig(url: str) -> bool:
+    return "instagram.com" in (urlparse(url).hostname or "")
+
+
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "heic"}
 
 
@@ -80,6 +112,15 @@ def info():
         with yt_dlp.YoutubeDL(base_opts()) as ydl:
             data = ydl.extract_info(url, download=False)
     except Exception as e:
+        # Instagram photo post (no video): fall back to the embed page
+        if is_ig(url) and "no video" in str(e).lower():
+            try:
+                photos, who = ig_photos(url)
+            except Exception:
+                photos, who = [], None
+            if photos:
+                return jsonify(uploader=who, items=[{"index": i, "title": f"Photo {i + 1}", "thumbnail": u,
+                                                     "type": "image", "duration": None} for i, u in enumerate(photos)])
         return jsonify(error=clean_error(e)), 400
 
     entries = data.get("entries") if data.get("_type") == "playlist" else [data]
@@ -106,6 +147,28 @@ def download():
     mode = body.get("mode") or "video"
     if not allowed(url):
         return jsonify(error="Invalid link."), 400
+
+    # Instagram photo posts come from the embed page; saved as JPG
+    if mode == "image" and is_ig(url):
+        try:
+            photos, _ = ig_photos(url)
+            if 0 <= index < len(photos):
+                req = urllib.request.Request(photos[index], headers={"User-Agent": UA})
+                raw = urllib.request.urlopen(req, timeout=30).read()
+                code = (IG_POST.search(url).group(1)) if IG_POST.search(url) else "instagram"
+                name = f"{code}_{index + 1}.jpg"
+                try:
+                    from PIL import Image
+                    buf = io.BytesIO()
+                    Image.open(io.BytesIO(raw)).convert("RGB").save(buf, "JPEG", quality=95)
+                    raw = buf.getvalue()
+                except Exception:
+                    name = f"{code}_{index + 1}.webp"
+                resp = send_file(io.BytesIO(raw), mimetype=mimetypes.guess_type(name)[0], as_attachment=True, download_name=name)
+                resp.headers["X-Filename"] = name
+                return resp
+        except Exception:
+            pass  # fall through to yt-dlp (photos inside video carousels etc.)
 
     fmt = {
         "audio": "bestaudio[ext=m4a]/bestaudio/best",
