@@ -98,6 +98,11 @@ def clean_error(e: Exception) -> str:
     return msg[:220]
 
 
+@app.get("/api/version")
+def version():
+    return jsonify(version="ig-photos-2")
+
+
 @app.get("/")
 def index():
     return send_from_directory(STATIC, "index.html")
@@ -114,13 +119,18 @@ def info():
     except Exception as e:
         # Instagram photo post (no video): fall back to the embed page
         if is_ig(url) and "no video" in str(e).lower():
+            why = ""
             try:
                 photos, who = ig_photos(url)
-            except Exception:
+                if not photos:
+                    why = "no image on the embed page"
+            except Exception as ex:
                 photos, who = [], None
+                why = str(ex)[:120]
             if photos:
                 return jsonify(uploader=who, items=[{"index": i, "title": f"Photo {i + 1}", "thumbnail": u,
                                                      "type": "image", "duration": None} for i, u in enumerate(photos)])
+            return jsonify(error="Instagram photo post could not be read (" + why + ")."), 400
         return jsonify(error=clean_error(e)), 400
 
     entries = data.get("entries") if data.get("_type") == "playlist" else [data]
